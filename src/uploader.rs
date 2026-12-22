@@ -1,7 +1,7 @@
 use crate::browser::{find_browser, launch_isolated_browser, ManagedBrowser};
 use crate::cdp::{close_tab, create_tab, list_targets, CdpSession};
 use crate::image_patch::{blank_showcase_title, prepare_for_showcase, PreparedImage};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::time::{sleep, Duration};
@@ -135,11 +135,11 @@ impl SteamUploader {
                     .await
             }
             ShowcaseMode::Screenshot => {
-                self.upload_via_cm_bridge(port, &prepared, 760, 760, 0, 5, true)
+                self.upload_via_cm_bridge(port, &prepared, 767, 480, 0, 5, true)
                     .await
             }
             ShowcaseMode::Workshop => {
-                self.upload_via_cm_bridge(port, &prepared, 480, 480, 1, 0, false)
+                self.upload_via_cm_bridge(port, &prepared, 767, 480, 1, 0, true)
                     .await
             }
         }
@@ -319,30 +319,60 @@ impl SteamUploader {
             .ok_or_else(|| anyhow!("missing upload url"))?
             .to_string();
 
-        // 2. HTTP PUT to Steam Cloud storage endpoint
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()?;
-        let mut req = http.put(&upload_url).body(prepared.bytes.clone());
-        if let Some(headers) = begin_json.get("headers").and_then(|v| v.as_array()) {
-            for pair in headers {
-                if let (Some(k), Some(v)) = (
-                    pair.get(0).and_then(|x| x.as_str()),
-                    pair.get(1).and_then(|x| x.as_str()),
-                ) {
-                    req = req.header(k, v);
-                }
+        // 2. HTTP PUT to Steam Cloud storage endpoint (use HTTP/1.1 + system proxy + retry)
+        let mut client_builder = reqwest::Client::builder()
+            .http1_only()
+            .timeout(Duration::from_secs(120));
+        if let Some(proxy_url) = detect_system_proxy() {
+            if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+                client_builder = client_builder.proxy(proxy);
             }
         }
-        let put_resp = req
-            .send()
-            .await
-            .context("HTTP PUT to Steam Cloud failed")?;
-        if !put_resp.status().is_success() {
-            return Err(anyhow!(
-                "Steam Cloud 上传失败，HTTP 状态码: {}",
-                put_resp.status()
-            ));
+        let http = client_builder.build()?;
+
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut put_ok = false;
+        for attempt in 1..=3 {
+            let mut req = http
+                .put(&upload_url)
+                .header("Content-Length", prepared.bytes.len().to_string())
+                .body(prepared.bytes.clone());
+            if let Some(headers) = begin_json.get("headers").and_then(|v| v.as_array()) {
+                for pair in headers {
+                    if let (Some(k), Some(v)) = (
+                        pair.get(0).and_then(|x| x.as_str()),
+                        pair.get(1).and_then(|x| x.as_str()),
+                    ) {
+                        if !k.eq_ignore_ascii_case("content-length") {
+                            req = req.header(k, v);
+                        }
+                    }
+                }
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    put_ok = true;
+                    break;
+                }
+                Ok(resp) => {
+                    last_err = Some(anyhow!(
+                        "Steam Cloud HTTP PUT 返回状态码 {} (第 {} 次尝试)",
+                        resp.status(),
+                        attempt
+                    ));
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!(
+                        "HTTP PUT to Steam Cloud failed (attempt {}): {:#}",
+                        attempt,
+                        e
+                    ));
+                }
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+        if !put_ok {
+            return Err(last_err.unwrap_or_else(|| anyhow!("HTTP PUT to Steam Cloud failed")));
         }
 
         // 3. Cloud.CommitHTTPUpload#1
@@ -388,4 +418,217 @@ impl SteamUploader {
             item_id
         ))
     }
+
+    /// Automatically open Steam's showcase editor (`https://steamcommunity.com/my/edit/showcases`),
+    /// place the uploaded item IDs into the matching showcase type (reusing an existing slot of that
+    /// type or picking the first empty slot so other showcases are untouched), and click Save.
+    pub async fn apply_to_profile_showcase(
+        &mut self,
+        mode: ShowcaseMode,
+        item_ids: &[String],
+    ) -> Result<String> {
+        if item_ids.is_empty() {
+            return Err(anyhow!("没有可配置的作品 ID"));
+        }
+        let port = self.ensure_login_browser().await?;
+
+        // Map mode to Steam profile_showcase[] value:
+        // 12 = My Workshop Showcase (up to 5 items)
+        // 7  = Screenshot Showcase (up to 4 items)
+        // 22 = Featured Artwork Showcase (1 item) / 13 = Artwork Showcase (up to 4 items)
+        let (showcase_type, max_slots) = match mode {
+            ShowcaseMode::Workshop => ("12", 5usize),
+            ShowcaseMode::Screenshot => ("7", 4usize),
+            ShowcaseMode::Artwork => {
+                if item_ids.len() == 1 {
+                    ("22", 1usize)
+                } else {
+                    ("13", 4usize)
+                }
+            }
+        };
+
+        let ids_slice: Vec<&str> = item_ids
+            .iter()
+            .take(max_slots)
+            .map(|s| s.as_str())
+            .collect();
+        let ids_json = serde_json::to_string(&ids_slice)?;
+
+        let edit_url = "https://steamcommunity.com/my/edit/showcases";
+        let tab = create_tab(port, edit_url).await?;
+        let tab_id = tab.id.clone();
+        let ws = tab
+            .ws_url
+            .ok_or_else(|| anyhow!("showcase editor tab missing webSocketDebuggerUrl"))?;
+
+        let result = async {
+            let mut session = CdpSession::connect(&ws).await?;
+            session.navigate(edit_url).await?;
+
+            // Wait for showcase select elements to render
+            let mut ready = false;
+            for _ in 0..40 {
+                let state = session
+                    .eval_string(
+                        r#"(function(){
+                            if (location.href.includes('/login')) return 'login';
+                            return document.querySelectorAll('select[name="profile_showcase[]"]').length > 0 ? 'ready' : 'wait';
+                        })()"#,
+                        false,
+                        10,
+                    )
+                    .await
+                    .unwrap_or_default();
+                if state == "ready" {
+                    ready = true;
+                    break;
+                }
+                if state == "login" {
+                    return Err(anyhow!("Steam 网页未登录，无法自动保存展柜"));
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+            if !ready {
+                return Err(anyhow!("等待 Steam 个人资料展柜编辑页加载超时"));
+            }
+
+            // Select showcase type in existing matching slot or first empty slot ("0")
+            let select_js = format!(
+                r#"(function(){{
+                    const selects = Array.from(document.querySelectorAll('select[name="profile_showcase[]"]'));
+                    const target = selects.find(s => s.value === "{st}") || selects.find(s => s.value === "0");
+                    if (!target) return JSON.stringify({{ok:false, reason:"没有空闲的展柜槽位，请先在 Steam 展柜设置页腾出一个空位"}});
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
+                    setter.call(target, "{st}");
+                    target.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                    return JSON.stringify({{ok:true, slot: target.id}});
+                }})()"#,
+                st = showcase_type
+            );
+            let sel_raw = session.eval_string(&select_js, false, 15).await?;
+            let sel_json: serde_json::Value = serde_json::from_str(&sel_raw)?;
+            if sel_json.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let reason = sel_json
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("选择展柜槽位失败");
+                return Err(anyhow!("{}", reason));
+            }
+            let slot_id = sel_json
+                .get("slot")
+                .and_then(|v| v.as_str())
+                .unwrap_or("showcase")
+                .to_string();
+
+            sleep(Duration::from_millis(800)).await;
+
+            // Fill rgShowcaseConfig[{st}_0][i][publishedfileid] and click Save
+            let fill_js = format!(
+                r#"(function(){{
+                    const ids = {ids};
+                    const form = document.querySelectorAll("form")[0];
+                    if (!form) return JSON.stringify({{ok:false, reason:"未找到展柜表单"}});
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                    for (let i = 0; i < ids.length; i++) {{
+                        const pfName = "rgShowcaseConfig[{st}_0][" + i + "][publishedfileid]";
+                        let pfInput = form.querySelector('input[name="' + pfName + '"]');
+                        if (!pfInput) {{
+                            pfInput = document.createElement("input");
+                            pfInput.type = "hidden";
+                            pfInput.name = pfName;
+                            form.appendChild(pfInput);
+                        }}
+                        setter.call(pfInput, ids[i]);
+                        pfInput.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                        pfInput.dispatchEvent(new Event("change", {{ bubbles: true }}));
+
+                        const appName = "rgShowcaseConfig[{st}_0][" + i + "][appid]";
+                        const appInput = form.querySelector('input[name="' + appName + '"]');
+                        if (appInput) {{
+                            setter.call(appInput, "480");
+                            appInput.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                        }}
+                    }}
+                    const saveBtn = Array.from(document.querySelectorAll("button")).find(b => {{
+                        const t = (b.innerText || "").trim();
+                        return t === "保存" || t === "Save";
+                    }});
+                    if (!saveBtn) return JSON.stringify({{ok:false, reason:"未找到保存按钮"}});
+                    saveBtn.click();
+                    return JSON.stringify({{ok:true}});
+                }})()"#,
+                ids = ids_json,
+                st = showcase_type
+            );
+            let fill_raw = session.eval_string(&fill_js, false, 15).await?;
+            let fill_json: serde_json::Value = serde_json::from_str(&fill_raw)?;
+            if fill_json.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let reason = fill_json
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("写入展柜配置失败");
+                return Err(anyhow!("{}", reason));
+            }
+
+            sleep(Duration::from_secs(2)).await;
+            Ok(format!(
+                "已自动将 {} 个作品配置到展柜槽位 ({}) 并保存！",
+                ids_slice.len(),
+                slot_id
+            ))
+        }
+        .await;
+
+        close_tab(port, &tab_id).await;
+        result
+    }
+}
+
+/// Detect Windows system HTTP proxy from Internet Settings so Steam Cloud PUT works behind proxies/accelerators.
+#[cfg(windows)]
+fn detect_system_proxy() -> Option<String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let raw: String = key.get_value("ProxyServer").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Handle both "127.0.0.1:10809" and "http=127.0.0.1:10809;https=127.0.0.1:10809"
+    let addr = if trimmed.contains('=') {
+        trimmed
+            .split(';')
+            .find_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                if k.eq_ignore_ascii_case("https") || k.eq_ignore_ascii_case("http") {
+                    Some(v.trim())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if addr.contains("://") {
+        Some(addr.to_string())
+    } else {
+        Some(format!("http://{}", addr))
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_system_proxy() -> Option<String> {
+    std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .ok()
 }

@@ -9,7 +9,9 @@
 - **支持三种展柜模式**：
   - **艺术作品展柜（Artwork）**：通过 CDP 自动化操作官方 `steamcommunity.com/sharedfiles/edititem/767/3/` 表单完成提交。
   - **截图展柜（Screenshot）**：复用 `steamcommunity.com/chat/` 的 Steam CM WebSocket 会话直传至 Steam Cloud 并自动修正 `1000×1` 尺寸。
-  - **创意工坊展柜（Workshop）**：复用 Steam CM WebSocket 通道直传发布。
+  - **创意工坊展柜（Workshop）**：复用 Steam CM WebSocket 通道直传发布为《Spacewar (480)》创意工坊物品并设置 `1000×1` 尺寸与空白标题。
+- **全自动配置并保存 Steam 展柜（v0.2.0 新增）**：上传完成后自动打开 Steam 个人资料展柜编辑页，自动寻找空闲槽位（或已有同类展柜槽位），依次填入作品 ID 并点击保存，无需手动去网页里一个个挑选！
+- **自动适配系统代理**：自动读取 Windows 系统代理设置，确保 Steam Cloud 上传在国内代理/加速器环境下稳定直通。
 - **纯 Rust 单文件二进制**：内置深色 Steam 风格本地 Web UI（支持拖拽多图、队列进度、实时日志、直达作品链接与展柜设置页），零外部运行时依赖。
 
 ## 🚀 快速开始

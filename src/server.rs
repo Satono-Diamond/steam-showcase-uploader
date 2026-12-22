@@ -103,6 +103,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/files/:id", delete(delete_file_handler))
         .route("/api/clear", post(clear_handler))
         .route("/api/start", post(start_handler))
+        .route("/api/apply-showcase", post(apply_showcase_handler))
         // Allow up to 64 MB per multipart upload (Steam max artwork size is 8 MB each)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
@@ -240,6 +241,71 @@ async fn clear_handler(State(state): State<Arc<AppState>>) -> StatusCode {
 #[derive(Deserialize)]
 struct StartQuery {
     mode: Option<String>,
+    auto_apply: Option<bool>,
+}
+
+fn extract_item_id(url: &str) -> Option<String> {
+    url.split("id=")
+        .nth(1)
+        .map(|rest| rest.split('&').next().unwrap_or(rest).trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+}
+
+async fn apply_showcase_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<StartQuery>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if *state.busy.lock().await {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "ok": false, "error": "任务正在进行中" })),
+        );
+    }
+    let mode = ShowcaseMode::from_str(q.mode.as_deref().unwrap_or("artwork"));
+    let item_ids: Vec<String> = state
+        .queue
+        .lock()
+        .await
+        .iter()
+        .filter(|i| i.status == "done")
+        .filter_map(|i| i.result_url.as_deref().and_then(extract_item_id))
+        .collect();
+
+    if item_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "当前队列中没有已完成上传的作品" })),
+        );
+    }
+
+    state
+        .push_log(format!(
+            "[展柜] 正在自动配置 {}（共 {} 个作品）并保存...",
+            mode.label(),
+            item_ids.len()
+        ))
+        .await;
+
+    let res = {
+        let mut up = state.uploader.lock().await;
+        up.apply_to_profile_showcase(mode, &item_ids).await
+    };
+
+    match res {
+        Ok(msg) => {
+            state.push_log(format!("[展柜] {}", msg)).await;
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "message": msg })))
+        }
+        Err(err) => {
+            state
+                .push_log(format!("[展柜失败] {}", err))
+                .await;
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            )
+        }
+    }
 }
 
 async fn start_handler(
@@ -258,6 +324,7 @@ async fn start_handler(
     }
 
     let mode = ShowcaseMode::from_str(q.mode.as_deref().unwrap_or("artwork"));
+    let auto_apply = q.auto_apply.unwrap_or(false);
     let state_clone = state.clone();
 
     tokio::spawn(async move {
@@ -316,6 +383,34 @@ async fn start_handler(
                             .push_log(format!("[失败] {}: {}", name, err))
                             .await;
                     }
+                }
+            }
+        }
+
+        if auto_apply {
+            let item_ids: Vec<String> = state_clone
+                .queue
+                .lock()
+                .await
+                .iter()
+                .filter(|i| i.status == "done")
+                .filter_map(|i| i.result_url.as_deref().and_then(extract_item_id))
+                .collect();
+            if !item_ids.is_empty() {
+                state_clone
+                    .push_log(format!(
+                        "[展柜] 上传完成，正在自动添加并保存 {}（{} 个作品）...",
+                        mode.label(),
+                        item_ids.len()
+                    ))
+                    .await;
+                let apply_res = {
+                    let mut up = state_clone.uploader.lock().await;
+                    up.apply_to_profile_showcase(mode, &item_ids).await
+                };
+                match apply_res {
+                    Ok(msg) => state_clone.push_log(format!("[展柜] {}", msg)).await,
+                    Err(err) => state_clone.push_log(format!("[展柜失败] {}", err)).await,
                 }
             }
         }
