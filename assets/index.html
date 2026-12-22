@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Steam 展柜一键上传工具 · Steam Showcase Uploader</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f141c;
+      --panel: #171f2b;
+      --panel-2: #1d2736;
+      --border: #2a374b;
+      --accent: #66c0f4;
+      --accent-2: #2a75bb;
+      --ok: #5cb85c;
+      --warn: #f0ad4e;
+      --err: #e05252;
+      --text: #e6edf3;
+      --muted: #8b9bb4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at top right, #1b2838 0%, var(--bg) 55%);
+      color: var(--text);
+      padding: 24px 16px 48px;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 { font-size: 22px; margin: 0; display: flex; align-items: center; gap: 10px; }
+    .badge {
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(102, 192, 244, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(102, 192, 244, 0.3);
+      font-weight: 500;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.busy { background: var(--warn); }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .row.between { justify-content: space-between; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 9px 15px;
+      border-radius: 9px;
+      font-size: 14px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); background: #243245; }
+    button.primary {
+      background: linear-gradient(135deg, #2a75bb, #47a3db);
+      border-color: transparent;
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+    button.danger:hover:not(:disabled) { border-color: var(--err); color: #ff8e8e; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .modes { display: flex; gap: 8px; flex-wrap: wrap; }
+    .mode-btn.active {
+      background: rgba(102, 192, 244, 0.18);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      background: rgba(15, 20, 28, 0.45);
+    }
+    .dropzone.drag { border-color: var(--accent); color: var(--accent); background: rgba(102, 192, 244, 0.08); }
+    .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .list { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+    .item {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 12px;
+      align-items: center;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .item-name { font-weight: 600; word-break: break-all; }
+    .item-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .tag {
+      font-size: 12px; padding: 3px 8px; border-radius: 6px;
+      background: rgba(139, 155, 180, 0.15); color: var(--muted);
+    }
+    .tag.done { background: rgba(92, 184, 92, 0.16); color: #7ee27e; }
+    .tag.running { background: rgba(240, 173, 78, 0.16); color: #f6c978; }
+    .tag.error { background: rgba(224, 82, 82, 0.16); color: #ff8a8a; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .logs {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12px;
+      background: #0b0f15;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #b7c7db;
+      line-height: 1.5;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Steam 展柜一键上传工具 <span class="badge">Rust 开源版</span></h1>
+        <div class="hint">全程使用官方浏览器登录会话，不读取密码，不明文保存 Token</div>
+      </div>
+      <div class="status-pill">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText">未连接 Steam 会话</span>
+      </div>
+    </header>
+
+    <div class="card">
+      <div class="row between">
+        <div class="row">
+          <button id="loginBtn" class="primary">1. 打开浏览器登录 Steam</button>
+          <a href="https://steamcommunity.com/my/edit/showcases" target="_blank" rel="noreferrer">打开 Steam 展柜设置页 ↗</a>
+        </div>
+        <div class="modes" id="modes">
+          <button class="mode-btn active" data-mode="artwork">艺术作品展柜</button>
+          <button class="mode-btn" data-mode="screenshot">截图展柜</button>
+          <button class="mode-btn" data-mode="workshop">创意工坊展柜</button>
+        </div>
+      </div>
+      <div class="hint" id="modeDesc">
+        艺术作品展柜：自动打开 Steam 官方艺术作品表单，自动补丁 GIF 尾字节并设置 1000×1 尺寸与空白标题。
+      </div>
+    </div>
+
+    <div class="card">
+      <div id="dropzone" class="dropzone">
+        <strong>点击选择或直接拖入 GIF / PNG / JPG 图片（支持多选）</strong>
+        <div class="hint">原文件不会被修改；GIF 尾字节补丁（0x3B → 0x21）仅作用于临时上传副本</div>
+        <input id="fileInput" type="file" accept=".gif,.png,.jpg,.jpeg,.webp,image/*" multiple hidden />
+      </div>
+
+      <div id="queueList" class="list"></div>
+
+      <div class="row between" style="margin-top: 14px;">
+        <div class="hint" id="queueSummary">当前队列：0 个文件</div>
+        <div class="row">
+          <button id="clearBtn" class="danger">清空队列</button>
+          <button id="startBtn" class="primary">2. 开始一键上传</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between" style="margin-bottom: 8px;">
+        <strong>运行日志</strong>
+        <span class="hint">若连接超时，请先确认加速器已加速 Steam 社区</span>
+      </div>
+      <div id="logs" class="logs">等待操作...</div>
+    </div>
+
+    <footer>
+      Steam Showcase Uploader · MIT Open Source · Pure Rust + CDP
+    </footer>
+  </div>
+
+  <script>
+    const modeDescriptions = {
+      artwork: '艺术作品展柜：自动打开 Steam 官方表单，自动补丁 GIF 尾字节、设置 1000×1 尺寸、空白标题并提交。',
+      screenshot: '截图展柜：复用 Steam 网页聊天 CM 会话直传并自动更新 1000×1 尺寸，免客户端确认邮件。',
+      workshop: '创意工坊展柜：复用 Steam 网页聊天 CM 会话直传至工坊展柜并设置空白标题。',
+    };
+
+    let selectedMode = 'artwork';
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('fileInput');
+    const queueList = document.getElementById('queueList');
+    const queueSummary = document.getElementById('queueSummary');
+    const logsEl = document.getElementById('logs');
+    const statusDot = document.getElementById('statusDot');
+    const statusText = document.getElementById('statusText');
+    const loginBtn = document.getElementById('loginBtn');
+    const startBtn = document.getElementById('startBtn');
+    const clearBtn = document.getElementById('clearBtn');
+
+    document.querySelectorAll('.mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mode-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        selectedMode = btn.dataset.mode;
+        document.getElementById('modeDesc').textContent = modeDescriptions[selectedMode];
+      });
+    });
+
+    dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('drag'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('drag');
+      if (e.dataTransfer.files.length) uploadFilesToQueue(e.dataTransfer.files);
+    });
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files.length) uploadFilesToQueue(fileInput.files);
+      fileInput.value = '';
+    });
+
+    async function uploadFilesToQueue(fileList) {
+      const form = new FormData();
+      for (const f of fileList) form.append('files', f, f.name);
+      await fetch('/api/files', { method: 'POST', body: form });
+      await refreshState();
+    }
+
+    loginBtn.addEventListener('click', async () => {
+      loginBtn.disabled = true;
+      await fetch('/api/login', { method: 'POST' });
+      await refreshState();
+      loginBtn.disabled = false;
+    });
+
+    startBtn.addEventListener('click', async () => {
+      await fetch('/api/start?mode=' + encodeURIComponent(selectedMode), { method: 'POST' });
+      await refreshState();
+    });
+
+    clearBtn.addEventListener('click', async () => {
+      await fetch('/api/clear', { method: 'POST' });
+      await refreshState();
+    });
+
+    async function removeItem(id) {
+      await fetch('/api/files/' + encodeURIComponent(id), { method: 'DELETE' });
+      await refreshState();
+    }
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    async function refreshState() {
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        const s = await res.json();
+
+        statusDot.className = 'dot' + (s.logged_in ? ' ok' : (s.busy ? ' busy' : ''));
+        statusText.textContent = s.logged_in
+          ? ('已登录 Steam' + (s.steam_id ? ' (' + s.steam_id + ')' : ''))
+          : (s.status_message || '未连接 Steam 会话');
+
+        startBtn.disabled = s.busy || s.items.length === 0;
+        clearBtn.disabled = s.busy || s.items.length === 0;
+
+        queueSummary.textContent = `当前队列：${s.items.length} 个文件`;
+        queueList.innerHTML = '';
+        for (const item of s.items) {
+          const el = document.createElement('div');
+          el.className = 'item';
+          const statusClass = item.status === 'done' ? 'done' : item.status === 'uploading' ? 'running' : item.status === 'error' ? 'error' : '';
+          const linkHtml = item.result_url ? ` · <a href="${item.result_url}" target="_blank" rel="noreferrer">查看作品 ↗</a>` : '';
+          const errHtml = item.error ? ` · ${item.error}` : '';
+          el.innerHTML = `
+            <div>
+              <div class="item-name">${item.name}</div>
+              <div class="item-meta">${formatSize(item.size)} · ${item.format}${item.gif_patched ? ' · 已启用 GIF 尾字节补丁' : ''}${linkHtml}${errHtml}</div>
+            </div>
+            <span class="tag ${statusClass}">${item.status_label}</span>
+            <button ${s.busy ? 'disabled' : ''} data-rm="${item.id}">移除</button>
+          `;
+          el.querySelector('button').addEventListener('click', () => removeItem(item.id));
+          queueList.appendChild(el);
+        }
+
+        if (s.logs && s.logs.length) {
+          logsEl.textContent = s.logs.join('\n');
+          logsEl.scrollTop = logsEl.scrollHeight;
+        }
+      } catch (e) {
+        // Ignore transient polling errors
+      }
+    }
+
+    setInterval(refreshState, 1200);
+    refreshState();
+  </script>
+</body>
+</html>
