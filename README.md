@@ -16,7 +16,11 @@
 
 > **提示**：使用前请确保网络可以正常访问 Steam 社区（国内用户请先开启加速器加速 Steam 社区）。
 
-### 方式一：从源码编译运行
+### 方式一：直接下载可执行程序（推荐）
+
+前往本仓库的 [Releases 页面](https://github.com/Satono-Diamond/steam-showcase-uploader/releases/latest) 下载 `steam-showcase-uploader.exe`，双击运行即可（无需安装 Rust 或任何运行库）。
+
+### 方式二：从源码编译运行
 
 需要安装 Rust 工具链（1.75+）：
 
@@ -28,7 +32,7 @@ cargo run --release
 
 程序启动后会自动在浏览器打开本地控制台（`http://127.0.0.1:<随机端口>`）。
 
-### 方式二：命令行参数
+### 方式三：命令行参数
 
 ```bash
 # 指定本地控制台端口
