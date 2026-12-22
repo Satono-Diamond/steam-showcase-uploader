@@ -242,6 +242,7 @@ async fn clear_handler(State(state): State<Arc<AppState>>) -> StatusCode {
 struct StartQuery {
     mode: Option<String>,
     auto_apply: Option<bool>,
+    allow_overwrite: Option<bool>,
 }
 
 fn extract_item_id(url: &str) -> Option<String> {
@@ -286,9 +287,11 @@ async fn apply_showcase_handler(
         ))
         .await;
 
+    let allow_overwrite = q.allow_overwrite.unwrap_or(false);
     let res = {
         let mut up = state.uploader.lock().await;
-        up.apply_to_profile_showcase(mode, &item_ids).await
+        up.apply_to_profile_showcase(mode, &item_ids, allow_overwrite)
+            .await
     };
 
     match res {
@@ -325,6 +328,7 @@ async fn start_handler(
 
     let mode = ShowcaseMode::from_str(q.mode.as_deref().unwrap_or("artwork"));
     let auto_apply = q.auto_apply.unwrap_or(false);
+    let allow_overwrite = q.allow_overwrite.unwrap_or(false);
     let state_clone = state.clone();
 
     tokio::spawn(async move {
@@ -406,7 +410,8 @@ async fn start_handler(
                     .await;
                 let apply_res = {
                     let mut up = state_clone.uploader.lock().await;
-                    up.apply_to_profile_showcase(mode, &item_ids).await
+                    up.apply_to_profile_showcase(mode, &item_ids, allow_overwrite)
+                        .await
                 };
                 match apply_res {
                     Ok(msg) => state_clone.push_log(format!("[展柜] {}", msg)).await,

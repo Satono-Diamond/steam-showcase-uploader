@@ -198,7 +198,11 @@
           <div class="hint" id="queueSummary">当前队列：0 个文件</div>
           <label class="hint" style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer;">
             <input id="autoApplyCheck" type="checkbox" checked />
-            上传完成后自动添加并保存到 Steam 个人资料展柜
+            上传完成后自动延续空位并保存到 Steam 展柜
+          </label>
+          <label class="hint" style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;margin-left:14px;cursor:pointer;">
+            <input id="overwriteCheck" type="checkbox" />
+            无空位时允许覆盖已有同类展柜
           </label>
         </div>
         <div class="row">
@@ -242,6 +246,7 @@
     const clearBtn = document.getElementById('clearBtn');
     const applyBtn = document.getElementById('applyBtn');
     const autoApplyCheck = document.getElementById('autoApplyCheck');
+    const overwriteCheck = document.getElementById('overwriteCheck');
 
     document.querySelectorAll('.mode-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -281,13 +286,15 @@
 
     startBtn.addEventListener('click', async () => {
       const autoApply = autoApplyCheck.checked ? 'true' : 'false';
-      await fetch('/api/start?mode=' + encodeURIComponent(selectedMode) + '&auto_apply=' + autoApply, { method: 'POST' });
+      const allowOverwrite = overwriteCheck.checked ? 'true' : 'false';
+      await fetch('/api/start?mode=' + encodeURIComponent(selectedMode) + '&auto_apply=' + autoApply + '&allow_overwrite=' + allowOverwrite, { method: 'POST' });
       await refreshState();
     });
 
     applyBtn.addEventListener('click', async () => {
       applyBtn.disabled = true;
-      await fetch('/api/apply-showcase?mode=' + encodeURIComponent(selectedMode), { method: 'POST' });
+      const allowOverwrite = overwriteCheck.checked ? 'true' : 'false';
+      await fetch('/api/apply-showcase?mode=' + encodeURIComponent(selectedMode) + '&allow_overwrite=' + allowOverwrite, { method: 'POST' });
       await refreshState();
       applyBtn.disabled = false;
     });

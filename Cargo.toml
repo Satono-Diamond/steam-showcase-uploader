@@ -1,6 +1,6 @@
 [package]
 name = "steam-showcase-uploader"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Open-source Rust tool for uploading long-image GIF/PNG Steam profile showcases (Artwork, Screenshot, Workshop)"
 license = "MIT"

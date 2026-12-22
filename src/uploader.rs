@@ -420,12 +420,17 @@ impl SteamUploader {
     }
 
     /// Automatically open Steam's showcase editor (`https://steamcommunity.com/my/edit/showcases`),
-    /// place the uploaded item IDs into the matching showcase type (reusing an existing slot of that
-    /// type or picking the first empty slot so other showcases are untouched), and click Save.
+    /// place the uploaded item IDs into a showcase without clobbering existing ones:
+    /// 1. Prefer an empty showcase slot (`value === "0"`) if an unused option for `showcase_type`
+    ///    is available (supports extra showcases purchased from the Steam Points Shop via `purchaseid`).
+    /// 2. Otherwise, if an existing showcase of the same type still has empty item slots, append
+    ///    into the remaining empty slots.
+    /// 3. Only overwrite an existing full showcase when `allow_overwrite` is explicitly true.
     pub async fn apply_to_profile_showcase(
         &mut self,
         mode: ShowcaseMode,
         item_ids: &[String],
+        allow_overwrite: bool,
     ) -> Result<String> {
         if item_ids.is_empty() {
             return Err(anyhow!("没有可配置的作品 ID"));
@@ -493,18 +498,71 @@ impl SteamUploader {
                 return Err(anyhow!("等待 Steam 个人资料展柜编辑页加载超时"));
             }
 
-            // Select showcase type in existing matching slot or first empty slot ("0")
+            // Step 1: Decide target showcase slot (prefer NEW empty slot with an unused option)
             let select_js = format!(
                 r#"(function(){{
+                    const form = document.querySelectorAll("form")[0];
                     const selects = Array.from(document.querySelectorAll('select[name="profile_showcase[]"]'));
-                    const target = selects.find(s => s.value === "{st}") || selects.find(s => s.value === "0");
-                    if (!target) return JSON.stringify({{ok:false, reason:"没有空闲的展柜槽位，请先在 Steam 展柜设置页腾出一个空位"}});
-                    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
-                    setter.call(target, "{st}");
-                    target.dispatchEvent(new Event("change", {{ bubbles: true }}));
-                    return JSON.stringify({{ok:true, slot: target.id}});
+                    const maxSlots = {max_slots};
+                    const allowOverwrite = {allow_overwrite};
+
+                    const getPurchaseId = (sel) => {{
+                        const idxMatch = (sel.id || "").match(/showcase_(\d+)_select/);
+                        if (idxMatch) {{
+                            const p = document.querySelector('#showcase_' + idxMatch[1] + '_purchaseid');
+                            if (p && p.value) return p.value;
+                        }}
+                        return "0";
+                    }};
+
+                    const getOccupiedCount = (pid) => {{
+                        if (!form) return 0;
+                        let count = 0;
+                        for (let i = 0; i < maxSlots; i++) {{
+                            const inp = form.querySelector('input[name="rgShowcaseConfig[{st}_' + pid + '][' + i + '][publishedfileid]"]');
+                            if (inp && inp.value && inp.value !== "0") count++;
+                        }}
+                        return count;
+                    }};
+
+                    // 1) Try to allocate a NEW empty showcase slot if an unused option of type {st} exists
+                    const emptySlot = selects.find(s => s.value === "0");
+                    if (emptySlot) {{
+                        const opts = Array.from(emptySlot.options);
+                        const unusedIdx = opts.findIndex(o => o.value === "{st}" && !o.disabled);
+                        if (unusedIdx >= 0) {{
+                            emptySlot.selectedIndex = unusedIdx;
+                            emptySlot.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                            const pid = getPurchaseId(emptySlot);
+                            return JSON.stringify({{ ok: true, action: "new_slot", slot: emptySlot.id, purchaseId: pid, startIndex: 0 }});
+                        }}
+                    }}
+
+                    // 2) No unused showcase quota for a new slot — check existing showcases of type {st} for remaining empty item cells
+                    const existingSlots = selects.filter(s => s.value === "{st}");
+                    for (const sel of existingSlots) {{
+                        const pid = getPurchaseId(sel);
+                        const used = getOccupiedCount(pid);
+                        if (used < maxSlots) {{
+                            return JSON.stringify({{ ok: true, action: "append_existing", slot: sel.id, purchaseId: pid, startIndex: used }});
+                        }}
+                    }}
+
+                    // 3) Existing showcases are all full
+                    if (allowOverwrite && existingSlots.length > 0) {{
+                        const last = existingSlots[existingSlots.length - 1];
+                        const pid = getPurchaseId(last);
+                        return JSON.stringify({{ ok: true, action: "overwrite", slot: last.id, purchaseId: pid, startIndex: 0 }});
+                    }}
+
+                    return JSON.stringify({{
+                        ok: false,
+                        reason: "当前已有同类展柜且已放满，且账号暂无未使用的额外同类展柜额度（已保护原展柜未覆盖）。如需同时展示多组，可先在 Steam 点数商店购买额外展柜，或勾选「无空位时允许覆盖」后重试。"
+                    }});
                 }})()"#,
-                st = showcase_type
+                st = showcase_type,
+                max_slots = max_slots,
+                allow_overwrite = allow_overwrite
             );
             let sel_raw = session.eval_string(&select_js, false, 15).await?;
             let sel_json: serde_json::Value = serde_json::from_str(&sel_raw)?;
@@ -520,18 +578,42 @@ impl SteamUploader {
                 .and_then(|v| v.as_str())
                 .unwrap_or("showcase")
                 .to_string();
+            let action = sel_json
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("new_slot")
+                .to_string();
+            let start_index = sel_json
+                .get("startIndex")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
 
             sleep(Duration::from_millis(800)).await;
 
-            // Fill rgShowcaseConfig[{st}_0][i][publishedfileid] and click Save
+            // Step 2: Re-read purchaseId (in case Steam updated it asynchronously on change), fill slots, and click Save
             let fill_js = format!(
                 r#"(function(){{
                     const ids = {ids};
+                    const maxSlots = {max_slots};
+                    const startIndex = {start_index};
                     const form = document.querySelectorAll("form")[0];
                     if (!form) return JSON.stringify({{ok:false, reason:"未找到展柜表单"}});
+
+                    const sel = document.getElementById("{slot_id}");
+                    let pid = "0";
+                    if (sel) {{
+                        const m = (sel.id || "").match(/showcase_(\d+)_select/);
+                        if (m) {{
+                            const p = document.querySelector('#showcase_' + m[1] + '_purchaseid');
+                            if (p && p.value) pid = p.value;
+                        }}
+                    }}
+
                     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-                    for (let i = 0; i < ids.length; i++) {{
-                        const pfName = "rgShowcaseConfig[{st}_0][" + i + "][publishedfileid]";
+                    let written = 0;
+                    for (let i = 0; i < ids.length && (startIndex + i) < maxSlots; i++) {{
+                        const cell = startIndex + i;
+                        const pfName = "rgShowcaseConfig[{st}_" + pid + "][" + cell + "][publishedfileid]";
                         let pfInput = form.querySelector('input[name="' + pfName + '"]');
                         if (!pfInput) {{
                             pfInput = document.createElement("input");
@@ -543,12 +625,13 @@ impl SteamUploader {
                         pfInput.dispatchEvent(new Event("input", {{ bubbles: true }}));
                         pfInput.dispatchEvent(new Event("change", {{ bubbles: true }}));
 
-                        const appName = "rgShowcaseConfig[{st}_0][" + i + "][appid]";
+                        const appName = "rgShowcaseConfig[{st}_" + pid + "][" + cell + "][appid]";
                         const appInput = form.querySelector('input[name="' + appName + '"]');
                         if (appInput) {{
                             setter.call(appInput, "480");
                             appInput.dispatchEvent(new Event("change", {{ bubbles: true }}));
                         }}
+                        written++;
                     }}
                     const saveBtn = Array.from(document.querySelectorAll("button")).find(b => {{
                         const t = (b.innerText || "").trim();
@@ -556,9 +639,12 @@ impl SteamUploader {
                     }});
                     if (!saveBtn) return JSON.stringify({{ok:false, reason:"未找到保存按钮"}});
                     saveBtn.click();
-                    return JSON.stringify({{ok:true}});
+                    return JSON.stringify({{ok:true, written, pid}});
                 }})()"#,
                 ids = ids_json,
+                max_slots = max_slots,
+                start_index = start_index,
+                slot_id = slot_id,
                 st = showcase_type
             );
             let fill_raw = session.eval_string(&fill_js, false, 15).await?;
@@ -571,11 +657,20 @@ impl SteamUploader {
                 return Err(anyhow!("{}", reason));
             }
 
+            let written = fill_json
+                .get("written")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(ids_slice.len() as u64);
+            let action_label = match action.as_str() {
+                "new_slot" => "新增展柜槽位",
+                "append_existing" => "顺延补齐空闲格子",
+                _ => "覆盖更新已有展柜",
+            };
+
             sleep(Duration::from_secs(2)).await;
             Ok(format!(
-                "已自动将 {} 个作品配置到展柜槽位 ({}) 并保存！",
-                ids_slice.len(),
-                slot_id
+                "已自动{} ({})，写入 {} 个作品并保存！",
+                action_label, slot_id, written
             ))
         }
         .await;
