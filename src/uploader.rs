@@ -51,24 +51,23 @@ impl SteamUploader {
         }
     }
 
-    pub fn debug_port(&mut self) -> Option<u16> {
-        if let Some(b) = self.browser.as_mut() {
-            if b.is_alive() {
+    pub async fn debug_port(&mut self) -> Option<u16> {
+        if let Some(b) = self.browser.as_ref() {
+            if b.is_alive().await {
                 return Some(b.debug_port);
             }
         }
         self.browser = None;
-        None
+        crate::browser::try_reuse_saved_port(&self.data_dir).await
     }
 
     /// Ensure an isolated browser is running and navigated to steamcommunity.com/chat/.
     pub async fn ensure_login_browser(&mut self) -> Result<u16> {
-        if let Some(port) = self.debug_port() {
+        if let Some(port) = self.debug_port().await {
             return Ok(port);
         }
         let exe = find_browser(self.browser_override.as_deref())?;
-        let profile_dir = self.data_dir.join("browser-profile");
-        let managed = launch_isolated_browser(&exe, &profile_dir, STEAM_CHAT_URL).await?;
+        let managed = launch_isolated_browser(&exe, &self.data_dir, STEAM_CHAT_URL).await?;
         let port = managed.debug_port;
         self.browser = Some(managed);
         Ok(port)
@@ -76,7 +75,7 @@ impl SteamUploader {
 
     /// Check whether the Steam chat page is connected and return the user's SteamID64 if logged in.
     pub async fn check_steam_session(&mut self) -> Result<Option<String>> {
-        let port = match self.debug_port() {
+        let port = match self.debug_port().await {
             Some(p) => p,
             None => return Ok(None),
         };

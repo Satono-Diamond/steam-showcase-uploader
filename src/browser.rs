@@ -6,24 +6,63 @@ use tokio::time::{sleep, Duration};
 
 pub struct ManagedBrowser {
     pub debug_port: u16,
-    child: Child,
+    child: Option<Child>,
 }
 
 impl ManagedBrowser {
-    pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    pub async fn is_alive(&self) -> bool {
+        is_cdp_alive(self.debug_port).await
     }
 
     pub fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
-impl Drop for ManagedBrowser {
-    fn drop(&mut self) {
-        self.shutdown();
+/// Check whether a local CDP debugging port is responding to `/json/version`.
+pub async fn is_cdp_alive(port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{}/json/version", port);
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(800))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    matches!(client.get(&url).send().await, Ok(r) if r.status().is_success())
+}
+
+/// Read a previously saved CDP port if it is still alive.
+pub async fn try_reuse_saved_port(data_dir: &Path) -> Option<u16> {
+    // 1. Check our saved cdp-port.txt
+    let port_file = data_dir.join("cdp-port.txt");
+    if let Ok(text) = std::fs::read_to_string(&port_file) {
+        if let Ok(port) = text.trim().parse::<u16>() {
+            if is_cdp_alive(port).await {
+                return Some(port);
+            }
+        }
     }
+    // 2. Check Chromium's DevToolsActivePort inside browser-profile
+    let active_file = data_dir.join("browser-profile").join("DevToolsActivePort");
+    if let Ok(text) = std::fs::read_to_string(&active_file) {
+        if let Some(first_line) = text.lines().next() {
+            if let Ok(port) = first_line.trim().parse::<u16>() {
+                if is_cdp_alive(port).await {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn save_port(data_dir: &Path, port: u16) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(data_dir.join("cdp-port.txt"), port.to_string());
 }
 
 /// Find an available local ephemeral TCP port on 127.0.0.1.
@@ -38,10 +77,12 @@ pub fn find_browser(explicit: Option<&Path>) -> Result<PathBuf> {
         if p.is_file() {
             return Ok(p.to_path_buf());
         }
-        return Err(anyhow!("specified browser path does not exist: {}", p.display()));
+        return Err(anyhow!(
+            "specified browser path does not exist: {}",
+            p.display()
+        ));
     }
 
-    // Check optional data/browser.txt next to current working directory or exe
     if let Some(custom) = read_browser_txt() {
         if custom.is_file() {
             return Ok(custom);
@@ -128,10 +169,22 @@ fn find_windows_registry_browser() -> Option<PathBuf> {
     use winreg::RegKey;
 
     let keys = [
-        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"),
-        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"),
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        ),
     ];
     for (root, subkey) in keys {
         if let Ok(key) = RegKey::predef(root).open_subkey(subkey) {
@@ -147,13 +200,26 @@ fn find_windows_registry_browser() -> Option<PathBuf> {
 }
 
 /// Launch an isolated browser instance with a dedicated user-data-dir and local CDP debugging port.
+/// If a previous isolated browser is still alive on a saved port, reuse it directly.
 pub async fn launch_isolated_browser(
     executable: &Path,
-    profile_dir: &Path,
+    data_dir: &Path,
     initial_url: &str,
 ) -> Result<ManagedBrowser> {
-    std::fs::create_dir_all(profile_dir)
-        .with_context(|| format!("failed to create browser profile dir {}", profile_dir.display()))?;
+    if let Some(existing_port) = try_reuse_saved_port(data_dir).await {
+        return Ok(ManagedBrowser {
+            debug_port: existing_port,
+            child: None,
+        });
+    }
+
+    let profile_dir = data_dir.join("browser-profile");
+    std::fs::create_dir_all(&profile_dir).with_context(|| {
+        format!(
+            "failed to create browser profile dir {}",
+            profile_dir.display()
+        )
+    })?;
 
     let port = pick_free_port()?;
     let child = Command::new(executable)
@@ -163,6 +229,8 @@ pub async fn launch_isolated_browser(
         .arg("--no-default-browser-check")
         .arg("--disable-session-crashed-bubble")
         .arg("--hide-crash-restore-bubble")
+        .arg("--disable-background-mode")
+        .arg("--edge-skip-compat-layer-relaunch")
         .arg("--disable-features=Translate,MediaRouter")
         .arg("--window-size=1180,820")
         .arg(initial_url)
@@ -174,27 +242,29 @@ pub async fn launch_isolated_browser(
 
     let mut managed = ManagedBrowser {
         debug_port: port,
-        child,
+        child: Some(child),
     };
 
-    // Wait for CDP HTTP endpoint to come up
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
-    let version_url = format!("http://127.0.0.1:{}/json/version", port);
-
-    for _ in 0..40 {
-        if !managed.is_alive() {
-            return Err(anyhow!("浏览器启动后立即退出，请检查是否有残留进程占用配置目录"));
+    // Wait for CDP HTTP endpoint to come up.
+    // Note: Do NOT fail early if the initial child exits — Edge/Chrome on Windows often
+    // re-execs a new browser process or delegates to an existing instance sharing user-data-dir.
+    for _ in 0..48 {
+        if is_cdp_alive(port).await {
+            save_port(data_dir, port);
+            return Ok(managed);
         }
-        if let Ok(resp) = client.get(&version_url).send().await {
-            if resp.status().is_success() {
-                return Ok(managed);
-            }
+        // Also check if Chromium wrote a different active port (existing profile instance)
+        if let Some(reused) = try_reuse_saved_port(data_dir).await {
+            managed.debug_port = reused;
+            save_port(data_dir, reused);
+            return Ok(managed);
         }
         sleep(Duration::from_millis(250)).await;
     }
 
     managed.shutdown();
-    Err(anyhow!("等待浏览器 CDP 调试端口超时 (port {})", port))
+    Err(anyhow!(
+        "等待浏览器 CDP 调试端口超时 (port {})。如果已有本工具打开的旧浏览器窗口，请先将其关闭后重试。",
+        port
+    ))
 }
