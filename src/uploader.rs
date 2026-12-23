@@ -501,8 +501,9 @@ impl SteamUploader {
             // Step 1: Decide target showcase slot (prefer NEW empty slot with an unused option)
             let select_js = format!(
                 r#"(function(){{
-                    const form = document.querySelectorAll("form")[0];
                     const selects = Array.from(document.querySelectorAll('select[name="profile_showcase[]"]'));
+                    if (selects.length === 0) return JSON.stringify({{ok:false, reason:"未找到展柜槽位"}});
+                    const form = selects[0].closest("form") || document;
                     const maxSlots = {max_slots};
                     const allowOverwrite = {allow_overwrite};
 
@@ -512,11 +513,12 @@ impl SteamUploader {
                             const p = document.querySelector('#showcase_' + idxMatch[1] + '_purchaseid');
                             if (p && p.value) return p.value;
                         }}
-                        return "0";
+                        const chosen = sel.options[sel.selectedIndex];
+                        const dp = chosen ? chosen.getAttribute("data-purchaseid") : null;
+                        return dp || "0";
                     }};
 
                     const getOccupiedCount = (pid) => {{
-                        if (!form) return 0;
                         let count = 0;
                         for (let i = 0; i < maxSlots; i++) {{
                             const inp = form.querySelector('input[name="rgShowcaseConfig[{st}_' + pid + '][' + i + '][publishedfileid]"]');
@@ -531,10 +533,16 @@ impl SteamUploader {
                         const opts = Array.from(emptySlot.options);
                         const unusedIdx = opts.findIndex(o => o.value === "{st}" && !o.disabled);
                         if (unusedIdx >= 0) {{
+                            const chosenOpt = opts[unusedIdx];
+                            const optPid = chosenOpt.getAttribute("data-purchaseid") || "0";
                             emptySlot.selectedIndex = unusedIdx;
                             emptySlot.dispatchEvent(new Event("change", {{ bubbles: true }}));
-                            const pid = getPurchaseId(emptySlot);
-                            return JSON.stringify({{ ok: true, action: "new_slot", slot: emptySlot.id, purchaseId: pid, startIndex: 0 }});
+                            const idxMatch = (emptySlot.id || "").match(/showcase_(\d+)_select/);
+                            if (idxMatch) {{
+                                const p = document.querySelector('#showcase_' + idxMatch[1] + '_purchaseid');
+                                if (p && (!p.value || p.value === "")) p.value = optPid;
+                            }}
+                            return JSON.stringify({{ ok: true, action: "new_slot", slot: emptySlot.id, purchaseId: optPid, startIndex: 0 }});
                         }}
                     }}
 
@@ -557,7 +565,7 @@ impl SteamUploader {
 
                     return JSON.stringify({{
                         ok: false,
-                        reason: "当前已有同类展柜且已放满，且账号暂无未使用的额外同类展柜额度（已保护原展柜未覆盖）。如需同时展示多组，可先在 Steam 点数商店购买额外展柜，或勾选「无空位时允许覆盖」后重试。"
+                        reason: "当前已有同类展柜且已放满（" + existingSlots.length + " 个槽位均满），且账号暂无未使用的额外同类展柜额度（已保护原展柜未覆盖）。如需同时展示多组，可先在 Steam 点数商店购买额外的同类展柜，或勾选「无空位时允许覆盖」后重试。"
                     }});
                 }})()"#,
                 st = showcase_type,
@@ -587,20 +595,25 @@ impl SteamUploader {
                 .get("startIndex")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
+            let fallback_pid = sel_json
+                .get("purchaseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_string();
 
             sleep(Duration::from_millis(800)).await;
 
-            // Step 2: Re-read purchaseId (in case Steam updated it asynchronously on change), fill slots, and click Save
+            // Step 2: Re-read purchaseId, fill slots in the REAL showcase form, and click Save
             let fill_js = format!(
                 r#"(function(){{
                     const ids = {ids};
                     const maxSlots = {max_slots};
                     const startIndex = {start_index};
-                    const form = document.querySelectorAll("form")[0];
+                    const sel = document.getElementById("{slot_id}");
+                    const form = (sel && sel.closest("form")) || document.querySelector('select[name="profile_showcase[]"]')?.closest("form");
                     if (!form) return JSON.stringify({{ok:false, reason:"未找到展柜表单"}});
 
-                    const sel = document.getElementById("{slot_id}");
-                    let pid = "0";
+                    let pid = "{fallback_pid}";
                     if (sel) {{
                         const m = (sel.id || "").match(/showcase_(\d+)_select/);
                         if (m) {{
@@ -645,6 +658,7 @@ impl SteamUploader {
                 max_slots = max_slots,
                 start_index = start_index,
                 slot_id = slot_id,
+                fallback_pid = fallback_pid,
                 st = showcase_type
             );
             let fill_raw = session.eval_string(&fill_js, false, 15).await?;
